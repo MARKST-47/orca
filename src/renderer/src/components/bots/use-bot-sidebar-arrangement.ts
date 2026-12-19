@@ -2,9 +2,12 @@ import { useAppStoreWithHostStatuses } from '@/store/slices/runtime-status/views
 import { useMemo, useState } from 'react'
 import { useShallow } from '@/store/shallow'
 import { useAppStore } from '@/store'
-import { useAppStoreKey } from '@/store/use-app-store-keys'
+import { useAppStoreFields, useAppStoreKey } from '@/store/use-app-store-keys'
 import type { AppState } from '@/store/types'
 import { createAgentStatusEpochSelector } from '@/lib/agent-status/evidence/agent-status-epoch-selector'
+import { agentEntryCompletionAt } from '../../../../shared/agent-status/lifecycle/agent-completion-time'
+import type { AgentStatusEntry } from '../../../../shared/agent-status/contracts/agent-status-types'
+import { chatPaneKey } from '../../../../shared/agent-session/view/chat-pane-address'
 import {
   NO_ACTIVITY_STAMPS,
   selectActivityStampsFor,
@@ -22,7 +25,7 @@ import {
   selectStampedBotWorktrees,
   useBotWorkerWorkspaceStatuses
 } from './use-bot-worker-statuses'
-import { useBotsStatusWorkers } from '@/lib/bot-own-work'
+import { useBotsOwnChats, useBotsStatusWorkers } from '@/lib/bot-own-work'
 import type { BotRef } from '@/lib/bot-hosts'
 import { useOrderHeldWhileEngaged } from '@/components/sidebar/worktree-list/listing/use-order-hold'
 import { getBotWorkerWorktrees } from '../../../../shared/bots/bot-homes'
@@ -132,6 +135,44 @@ type GroupEntry = Extract<Entry, { kind: 'group' }>
 
 type RoomStatus = NonNullable<ReturnType<typeof botGroupStatus>>
 const NO_ROOM_STATUSES: ReadonlyMap<string, RoomStatus> = new Map()
+const NO_CHAT_ACTIVITY: readonly number[] = []
+const NO_BOT_REFS: readonly (BotRef | null)[] = []
+const AGENT_STATUS_FIELDS = ['agentStatusByPaneKey', 'agentStatusEpoch'] as const
+
+/** Activity time for one bot chat/thread status row, matching the row's displayed age. */
+function botChatEntryActivityAt(entry: AgentStatusEntry): number {
+  const completedAt = agentEntryCompletionAt(entry)
+  if (completedAt !== null) {
+    return completedAt
+  }
+  if (entry.state === 'done' && entry.sessionBoundary === true) {
+    return 0
+  }
+  return Number.isFinite(entry.stateStartedAt) ? entry.stateStartedAt : 0
+}
+
+const createBotChatActivitySelector = () =>
+  createAgentStatusEpochSelector(
+    (
+      state: Pick<AppState, 'agentStatusByPaneKey' | 'agentStatusEpoch'>,
+      paneKeysByEntry: readonly (readonly string[])[]
+    ) =>
+      paneKeysByEntry.map((paneKeys) => {
+        let latest = 0
+        for (const paneKey of paneKeys) {
+          const entry = state.agentStatusByPaneKey.get(paneKey)
+          if (!entry) {
+            continue
+          }
+          const at = botChatEntryActivityAt(entry)
+          if (at > latest) {
+            latest = at
+          }
+        }
+        return latest
+      })
+  )
+
 const createRoomStatusesSelector = () =>
   createAgentStatusEpochSelector((state: AppState, groups: readonly GroupEntry[]) => {
     const now = Date.now()
@@ -184,6 +225,43 @@ export function useBotSidebarArrangement(
   const folderActivityStamps = useAppStoreKey('folderActivityStamps', (folderActivityStamps) =>
     readsActivity ? folderActivityStamps : NO_ACTIVITY_STAMPS
   )
+  // A bot's chats (Home Chat, side chats, threads) update agentStatusByPaneKey even when the
+  // home folder's lastActivityAt isn't bumped (e.g. active/viewed turns or side chats).
+  const ownChatTargets = useMemo(
+    () =>
+      readsActivity
+        ? entries.map((entry) =>
+            entry.kind === 'bot' && !poppedOutIds?.has(entry.id) ? entry.bot : null
+          )
+        : NO_BOT_REFS,
+    [readsActivity, entries, poppedOutIds]
+  )
+  const ownChats = useBotsOwnChats(ownChatTargets)
+  const botChatPaneKeys = useMemo(
+    () =>
+      readsActivity
+        ? entries.map((entry, index) => {
+            if (entry.kind !== 'bot') {
+              return []
+            }
+            const links = entry.home.externalConversations
+            const chats = ownChats[index]
+            return [
+              ...(entry.bot.chatSessionId ? [chatPaneKey(entry.bot.chatSessionId)] : []),
+              ...(links ? links.map((link) => link.paneKey) : []),
+              ...(chats ? chats.map((chat) => chat.paneKey) : [])
+            ]
+          })
+        : [],
+    [readsActivity, entries, ownChats]
+  )
+  const [selectBotChatActivity] = useState(createBotChatActivitySelector)
+  const botChatActivity = useAppStoreFields(
+    AGENT_STATUS_FIELDS,
+    useShallow((s) =>
+      readsActivity ? selectBotChatActivity(s, botChatPaneKeys) : NO_CHAT_ACTIVITY
+    )
+  )
   // A group's row dot is its room members' turns, which its home's status doesn't hold. Compared
   // shallowly, so another agent's turn doesn't re-render the section.
   const groups = useMemo(
@@ -231,6 +309,7 @@ export function useBotSidebarArrangement(
                 })
               ),
         activityAt: Math.max(
+          botChatActivity[index] ?? 0,
           selectWorkspaceLastActivityAt(
             folderActivityStamps,
             entry.home,

@@ -69,6 +69,18 @@ export function useBotOwnChats(bot: BotRef | null): readonly BotRowLineChat[] | 
   return ownWork.useValue(bot)?.chats
 }
 
+/** Each agent's own side chats (`bots.chats.own`), for many agents at once. */
+export function useBotsOwnChats(
+  bots: readonly (BotRef | null)[]
+): (readonly BotRowLineChat[] | undefined)[] {
+  const hasOwnedBots = bots.some((bot) => bot !== null)
+  const all = ownWork.useAll(hasOwnedBots)
+  return useMemo(
+    () => bots.map((bot) => (bot ? all.get(bot.hostId)?.[bot.id]?.chats : undefined)),
+    [bots, all]
+  )
+}
+
 /** The bot's side chats (a host lists only bots that have some); undefined while not known for
  *  sure: unanswered, failed, a change still being read, or nothing listening. Never starts a read. */
 export function readBotOwnChats(bot: BotRef): readonly BotRowLineChat[] | undefined {
